@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import IntEnum
 
-from .parser import AuthEvent, EventKind
+from .parser import PAM_METHOD, SERVICE_ACCOUNT, AuthEvent, EventKind
 
 
 class Severity(IntEnum):
@@ -59,14 +59,17 @@ class Finding:
 class Config:
     brute_force_threshold: int = 10  # fallos desde una IP...
     window: timedelta = timedelta(minutes=5)  # ...dentro de esta ventana
-    spray_min_users: int = 5  # usuarios distintos desde una IP
+    spray_min_users: int = 5  # usuarios distintos desde una IP...
+    spray_window: timedelta = timedelta(days=1)  # ...en este tiempo (y lo mismo la enumeración)
     spray_max_attempts_per_user: float = 3.0  # pocos intentos por usuario = spraying, no fuerza bruta
     enumeration_min_users: int = 5  # usuarios inexistentes distintos desde una IP
     distributed_min_ips: int = 5  # IPs distintas contra la misma cuenta...
     distributed_window: timedelta = timedelta(days=1)  # ...en este tiempo (una botnet no tarda meses)
     failures_before_success: int = 3  # fallos previos que hacen sospechoso un acceso correcto
     scan_min_probes: int = 5  # conexiones al puerto 22 sin intentar entrar, desde una IP
-    privilege_failures: int = 3  # contraseñas mal en sudo/su del mismo usuario
+    privilege_failures: int = 3  # contraseñas mal en sudo/su del mismo usuario...
+    privilege_window: timedelta = timedelta(hours=1)  # ...en este tiempo
+    login_failures: int = 5  # contraseñas mal en la pantalla de inicio, dentro de la ventana de fuerza bruta
     # Logs web (ver webserver.py):
     web_scanner_min_sensitive: int = 3  # rutas sensibles distintas desde una IP -> escaneo
     web_scanner_min_404: int = 20  # rutas distintas con 404 desde una IP -> barrido...
@@ -169,6 +172,9 @@ def detect_password_spraying(events: list[AuthEvent], cfg: Config) -> list[Findi
             by_ip[e.ip].append(e)
     findings = []
     for ip, fails in by_ip.items():
+        # Dentro de un día: desde la IP de una oficina, en unos meses se equivoca casi todo el mundo.
+        _, start, _ = _max_distinct_in_window([(e.timestamp, e.user) for e in fails], cfg.spray_window)
+        fails = [e for e in fails if start <= e.timestamp <= start + cfg.spray_window]
         users = {e.user for e in fails}
         if len(users) >= cfg.spray_min_users and len(fails) / len(users) <= cfg.spray_max_attempts_per_user:
             findings.append(
@@ -194,6 +200,8 @@ def detect_user_enumeration(events: list[AuthEvent], cfg: Config) -> list[Findin
             invalid[e.ip].append(e)
     findings = []
     for ip, evs in invalid.items():
+        _, start, end = _max_distinct_in_window([(e.timestamp, e.user) for e in evs], cfg.spray_window)
+        evs = [e for e in evs if start <= e.timestamp <= end]
         names = sorted({e.user for e in evs})
         if len(names) >= cfg.enumeration_min_users:
             sample = ", ".join(names[:8]) + (", …" if len(names) > 8 else "")
@@ -327,6 +335,13 @@ def detect_ssh_scan(events: list[AuthEvent], cfg: Config) -> list[Finding]:
     ]
 
 
+def _max_failures(events: list[AuthEvent], window: timedelta) -> tuple[int, datetime, datetime]:
+    """Más contraseñas mal dentro de una ventana. Cada línea puede valer por varias (count)."""
+    if not events:
+        return 0, datetime.max, datetime.min
+    return _max_in_window([e.timestamp for e in events for _ in range(min(e.count, 1000))], window)
+
+
 def _by_host_and_user(events: list[AuthEvent], kinds: set[EventKind]) -> dict[tuple[str, str], list[AuthEvent]]:
     grouped: dict[tuple[str, str], list[AuthEvent]] = defaultdict(list)
     for e in events:
@@ -361,19 +376,43 @@ def detect_sudo_denied(events: list[AuthEvent], cfg: Config) -> list[Finding]:
 def detect_privilege_guessing(events: list[AuthEvent], cfg: Config) -> list[Finding]:
     findings = []
     for (_, user), evs in _by_host_and_user(events, {EventKind.SUDO_FAILED}).items():
-        total = sum(e.count for e in evs)
+        # El sudo de siempre deja cada fallo dos veces, en su línea y en la de PAM; sudo-rs, solo en la
+        # de PAM. Se cuenta por separado y vale la mayor: sumarlas sería contar doble.
+        by_source = ([e for e in evs if e.method == PAM_METHOD], [e for e in evs if e.method != PAM_METHOD])
+        total, start, end = max((_max_failures(s, cfg.privilege_window) for s in by_source), key=lambda r: r[0])
         if total >= cfg.privilege_failures:
             findings.append(
                 Finding(
                     Severity.MEDIUM,
                     "privilege_guessing",
                     f"'{user}' falló {total} veces la contraseña de sudo o su",
-                    evs[0].timestamp,
-                    evs[-1].timestamp,
+                    start,
+                    end,
                     total,
                     user=user,
                     mitre="T1548.003 Sudo and Sudo Caching",
                     details="alguien con una sesión abierta está probando contraseñas para hacerse root",
+                )
+            )
+    return findings
+
+
+def detect_local_login_guessing(events: list[AuthEvent], cfg: Config) -> list[Finding]:
+    findings = []
+    for (_, user), evs in _by_host_and_user(events, {EventKind.LOGIN_FAILED}).items():
+        total, start, end = _max_failures(evs, cfg.window)
+        if total >= cfg.login_failures:
+            findings.append(
+                Finding(
+                    Severity.MEDIUM,
+                    "local_login_guessing",
+                    f"{total} contraseñas mal seguidas en la pantalla de inicio, cuenta '{user}'",
+                    start,
+                    end,
+                    total,
+                    user=user,
+                    mitre="T1110.001 Password Guessing",
+                    details="alguien delante del equipo (o por escritorio remoto) está probando contraseñas",
                 )
             )
     return findings
@@ -385,9 +424,19 @@ def detect_account_created(events: list[AuthEvent], cfg: Config) -> list[Finding
         if e.kind is not EventKind.ACCOUNT_CREATED:
             continue
         root_clone = e.extra == "UID=0"
+        service = e.method == SERVICE_ACCOUNT
+        if root_clone:
+            severity = Severity.CRITICAL
+            details = "una cuenta con UID 0 tiene todos los permisos de root: es una puerta trasera típica"
+        elif service:
+            severity = Severity.LOW
+            details = "cuenta de servicio, sin terminal: lo normal al instalar un paquete"
+        else:
+            severity = Severity.MEDIUM
+            details = "comprueba que la creó alguien de confianza: crear cuentas es una forma de quedarse dentro"
         findings.append(
             Finding(
-                Severity.CRITICAL if root_clone else Severity.MEDIUM,
+                severity,
                 "account_created",
                 f"Cuenta nueva '{e.user}'" + (" con UID 0 (otro root)" if root_clone else ""),
                 e.timestamp,
@@ -395,11 +444,7 @@ def detect_account_created(events: list[AuthEvent], cfg: Config) -> list[Finding
                 1,
                 user=e.user,
                 mitre="T1136.001 Create Account",
-                details=(
-                    "una cuenta con UID 0 tiene todos los permisos de root: es una puerta trasera típica"
-                    if root_clone
-                    else "comprueba que la creó alguien de confianza: crear cuentas es una forma de quedarse dentro"
-                ),
+                details=details,
             )
         )
     return findings
@@ -440,6 +485,7 @@ DETECTORS = [
     detect_ssh_scan,
     detect_sudo_denied,
     detect_privilege_guessing,
+    detect_local_login_guessing,
     detect_account_created,
     detect_admin_group,
 ]

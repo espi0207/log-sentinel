@@ -10,7 +10,7 @@ Entiende los dos formatos de fecha habituales:
     Sep 25 10:15:32 servidor sshd[1234]: ...                    (syslog clásico)
     2026-09-25T10:15:32.123456+02:00 servidor sshd[1234]: ...   (Ubuntu 24.04, rsyslog moderno)
 
-y los dos nombres del proceso de SSH, "sshd" y "sshd-session" (este último desde OpenSSH 9.8).
+y los nombres del proceso de SSH: "sshd", "sshd-session" (desde OpenSSH 9.8) y "sshd-auth" (desde la 10).
 """
 
 from __future__ import annotations
@@ -28,13 +28,13 @@ MONTHS = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct No
 
 SYSLOG_LINE = re.compile(
     r"^(?P<mon>[A-Z][a-z]{2}) +(?P<day>\d{1,2}) (?P<time>\d{2}:\d{2}:\d{2}) (?P<host>\S+) "
-    r"(?P<proc>[\w.-]+)(?:\[\d+\])?: (?P<msg>.*)$"
+    r"(?P<proc>[\w.-]+)(?:\[\d+\]|\])?: (?P<msg>.*)$"  # el "]" suelto es de gdm: "gdm-password]: ..."
 )
 ISO_LINE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?) (?P<host>\S+) "
-    r"(?P<proc>[\w.-]+)(?:\[\d+\])?: (?P<msg>.*)$"
+    r"(?P<proc>[\w.-]+)(?:\[\d+\]|\])?: (?P<msg>.*)$"
 )
-SSH_PROCESSES = {"sshd", "sshd-session"}
+SSH_PROCESSES = {"sshd", "sshd-session", "sshd-auth"}
 IP = r"(?P<ip>[0-9a-fA-F.:]+)"
 
 # El nombre de usuario lo elige quien se conecta y sshd lo escribe tal cual, con espacios y todo:
@@ -73,7 +73,21 @@ SU_FAILED = [
     re.compile(r"^FAILED SU \(to (?P<target>\S+)\) (?P<user>\S+) on"),  # su de util-linux
     re.compile(r"^FAILED su for (?P<target>\S+) by (?P<user>\S+)"),  # su de shadow (antiguo)
 ]
-NEW_USER = re.compile(r"^new user: name=(?P<user>[^,\s]+), UID=(?P<uid>\d+)")
+# PAM apunta la contraseña mal puesta sea cual sea el programa. Hace falta para sudo-rs, el sudo que
+# trae Ubuntu desde la 25.10: no escribe el "3 incorrect password attempts" del sudo de siempre.
+#   pam_unix(sudo:auth): authentication failure; logname=ana uid=1000 ... ruser=ana rhost=  user=ana
+#   pam_unix(sudo:auth): 2 more authentication failures; logname=ana ...
+PAM_FAILED = re.compile(
+    r"^pam_\w+\((?P<service>[\w.-]+):auth\): (?:authentication failure|(?P<n>\d{1,6}) more authentication failures?); "
+    r"logname=\S* uid=\d+ euid=\d+ tty=\S* ruser=(?P<ruser>\S*) rhost=\S*(?: +user=(?P<user>\S*))?"
+)
+PRIVILEGE_SERVICES = {"sudo", "sudo-i", "su", "su-l", "polkit-1"}
+LOGIN_SERVICES = {"login", "gdm-password", "sddm", "lightdm", "kde", "xrdp-sesman"}
+PAM_METHOD = "pam"  # AuthEvent.method de lo que se ha sabido por PAM
+
+NEW_USER = re.compile(r"^new user: name=(?P<user>[^,\s]+), UID=(?P<uid>\d+)(?:.*, shell=(?P<shell>[^,\s]+))?")
+NO_LOGIN_SHELLS = ("/nologin", "/false")
+SERVICE_ACCOUNT = "service"  # AuthEvent.method de una cuenta de servicio, de las que crea un paquete al instalarse
 # "shadow group" es la misma operación escrita en /etc/gshadow: no se cuenta dos veces.
 GROUP_ADDED = [
     re.compile(r"^add '(?P<user>[^']+)' to group '(?P<group>[^']+)'"),
@@ -94,6 +108,7 @@ class EventKind(str, Enum):
     SUDO = "sudo"  # sudo permitido
     SUDO_DENIED = "sudo_denied"  # "user NOT in sudoers"
     SUDO_FAILED = "sudo_failed"  # contraseña mal en sudo o su
+    LOGIN_FAILED = "login_failed"  # contraseña mal en la pantalla de inicio de sesión
     ACCOUNT_CREATED = "account_created"
     GROUP_ADDED = "group_added"
 
@@ -160,7 +175,16 @@ def _parse_sudo(timestamp: datetime, host: str, msg: str) -> AuthEvent | None:
 
 
 def parse_system_message(timestamp: datetime, host: str, process: str, msg: str) -> AuthEvent | None:
-    """sudo, su y cambios de cuentas: lo que no es sshd pero también va a auth.log."""
+    """sudo, su, el inicio de sesión local y cambios de cuentas: lo que va a auth.log y no es sshd."""
+    if m := PAM_FAILED.match(msg):
+        service, count = m["service"], int(m["n"] or 1)
+        if service in PRIVILEGE_SERVICES:
+            # el sospechoso es quien ejecuta sudo o su (ruser), no la cuenta en la que quiere entrar
+            who = m["ruser"] or m["user"] or "?"
+            return AuthEvent(timestamp, host, EventKind.SUDO_FAILED, who, "", PAM_METHOD, count=count)
+        if service in LOGIN_SERVICES:
+            return AuthEvent(timestamp, host, EventKind.LOGIN_FAILED, m["user"] or "?", "", PAM_METHOD, count=count)
+        return None
     if process == "sudo":
         return _parse_sudo(timestamp, host, msg)
     if process == "su":
@@ -170,7 +194,9 @@ def parse_system_message(timestamp: datetime, host: str, process: str, msg: str)
         return None
     if process in ACCOUNT_PROCESSES:
         if m := NEW_USER.match(msg):
-            return AuthEvent(timestamp, host, EventKind.ACCOUNT_CREATED, m["user"], "", extra=f"UID={m['uid']}")
+            service = 0 < int(m["uid"]) < 1000 and (m["shell"] or "").endswith(NO_LOGIN_SHELLS)
+            method = SERVICE_ACCOUNT if service else None
+            return AuthEvent(timestamp, host, EventKind.ACCOUNT_CREATED, m["user"], "", method, extra=f"UID={m['uid']}")
         for regex in GROUP_ADDED:
             if m := regex.match(msg):
                 return AuthEvent(timestamp, host, EventKind.GROUP_ADDED, m["user"], "", extra=m["group"])

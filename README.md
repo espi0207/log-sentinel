@@ -116,19 +116,20 @@ Logs de SSH:
 | `success_after_failures` | crítica | una IP falla 3 veces o más y después entra (si entra bien con menos fallos, la cuenta vuelve a cero) | T1078 |
 | `distributed_attack` | alta | 5 IPs o más fallan contra la misma cuenta en un día | T1110 |
 | `brute_force` | media | 10 fallos desde una IP en 5 minutos. En un servidor que solo admite llaves cuentan los cortes antes de identificarse (`Connection closed by authenticating user ... [preauth]`), que es lo único que dejan los intentos | T1110.001 |
-| `password_spraying` | media | una IP prueba 5 cuentas existentes o más con pocos intentos en cada una | T1110.003 |
+| `password_spraying` | media | una IP prueba en un día 5 cuentas existentes o más, con pocos intentos en cada una | T1110.003 |
 | `root_login` | media | alguien entra directamente como root | T1078.003 |
-| `user_enumeration` | baja | una IP prueba 5 usuarios o más que no existen | |
+| `user_enumeration` | baja | una IP prueba en un día 5 usuarios o más que no existen | |
 | `ssh_scan` | baja | una IP se conecta 5 veces o más al puerto 22 sin intentar entrar (escáner) | T1046 |
 
 Lo que pasa dentro de la máquina (también queda en `auth.log`):
 
 | Regla | Prioridad | Cuándo salta | MITRE ATT&CK |
 |---|---|---|---|
-| `account_created` | crítica si tiene UID 0, si no media | `useradd` crea una cuenta | T1136.001 |
+| `account_created` | crítica si tiene UID 0; baja si es una cuenta de servicio sin terminal, de las que crea un paquete; si no, media | `useradd` crea una cuenta | T1136.001 |
 | `admin_group` | alta | alguien entra en `sudo`, `wheel`, `admin`, `root`, `docker` o `lxd` | T1098 |
 | `sudo_denied` | media | un usuario usa sudo sin tener permiso (`NOT in sudoers`) o pide una orden que no le dejan (`command not allowed`) | T1548.003 |
-| `privilege_guessing` | media | un usuario falla 3 veces o más la contraseña de sudo o su | T1548.003 |
+| `privilege_guessing` | media | un usuario falla 3 veces o más en una hora la contraseña de sudo, su o pkexec (también con sudo-rs, el sudo de Ubuntu desde la 25.10) | T1548.003 |
+| `local_login_guessing` | media | 5 contraseñas mal en 5 minutos en la pantalla de inicio de sesión (GDM, SDDM, LightDM o consola) | T1110.001 |
 
 Logs web (`--web`, formato combined de nginx/Apache):
 
