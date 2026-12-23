@@ -21,7 +21,7 @@ from .dashboard import dashboard_from
 from .detectors import Config, Finding, Severity, analyze
 from .follow import Tailer
 from .live import LiveEngine
-from .notifier import NotifyError, build_notifier, deliver
+from .notifier import NotifyError, Outbox, build_notifier
 from .parser import parse_lines, read_lines
 from .report import INDENT, severity_tag, to_json, to_markdown, to_text, web_to_json, web_to_markdown, web_to_text
 from .webserver import analyze_web, parse_web_lines
@@ -140,18 +140,10 @@ def _build_notifiers(kinds):
     return notifiers
 
 
-def _emit(finding: Finding, notifiers, min_sev: Severity, host: str, out) -> None:
+def _emit(finding: Finding, out) -> None:
     stamp = paint(f"{finding.last_seen:%H:%M:%S}", "gray")
     print(f"{stamp} {severity_tag(finding.severity)}{paint(clean(finding.title), 'bold')}", file=out)
     print(paint(f"{' ' * 9}{INDENT}{clean(finding.details)}", "gray"), file=out)
-    if finding.severity < min_sev:
-        return
-    for notifier in notifiers:
-        try:
-            deliver(notifier, finding, host)
-        except NotifyError as exc:
-            # Si Telegram está caído no quiero que se pare la vigilancia: se avisa y se sigue.
-            print(paint(f"{' ' * 9}{INDENT}(no se pudo avisar por {notifier.name}: {exc})", "yellow"), file=out)
 
 
 def run_follow(path, mode, cfg, notifiers, min_sev, host, out, from_start=False, poll=1.0, stop=None, sleep=time.sleep):
@@ -163,18 +155,26 @@ def run_follow(path, mode, cfg, notifiers, min_sev, host, out, from_start=False,
     print(paint(f"Avisa a partir de prioridad {min_sev.label}. Ctrl-C para salir.\n", "gray"), file=out)
 
     tailer = Tailer(path, from_start=from_start)
-    engine = LiveEngine(mode.parse, mode.analyze, cfg, lambda f: _emit(f, notifiers, min_sev, host, out))
+    engine = LiveEngine(mode.parse, mode.analyze, cfg, lambda f: _emit(f, out))
+
+    def failed(notifier, exc):
+        print(paint(f"{' ' * 9}{INDENT}(no se pudo avisar por {notifier.name}: {exc})", "yellow"), file=out)
+
+    outboxes = [Outbox(n, host, on_error=failed) for n in notifiers]
     try:
         while stop is None or not stop():
             lines = tailer.read_new()
-            if lines:
-                engine.feed(lines)
-            else:
+            urgent = [f for f in engine.feed(lines) if f.severity >= min_sev] if lines else []
+            for box in outboxes:
+                box.add(urgent)  # aunque no haya nada nuevo: puede haber avisos esperando su turno
+            if not lines:
                 sleep(poll)
     except KeyboardInterrupt:
         print(paint("\nlog-sentinel parado.", "gray"), file=out)
     finally:
         tailer.close()
+        for box in outboxes:
+            box.flush(force=True)
     return 0
 
 

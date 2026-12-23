@@ -93,6 +93,9 @@ avisa una sola vez (si para y vuelve más tarde, se avisa de nuevo). Por defecto
 solo manda avisos de prioridad alta o crítica; lo demás lo enseña en pantalla. Se
 cambia con `--min-severity`.
 
+Si llegan muchos avisos de golpe, a Telegram y Discord van juntos en un solo mensaje, con
+los más graves arriba.
+
 Los tokens de Telegram y Discord se pasan por variables de entorno. Cómo sacarlos,
 y un servicio de systemd para dejarlo funcionando, está en [docs/avisos.md](docs/avisos.md).
 
@@ -209,7 +212,6 @@ Algunas cosas que me costó más resolver:
   codificaciones que no contemplo. Un WAF como ModSecurity hace mucho más.
 - Solo ve lo que queda escrito en el log. Si alguien entra y lo borra, no hay nada
   que analizar; para eso está mandar los logs a otra máquina.
-- Si llegan muchos avisos de golpe se mandan uno por uno. Está en el TODO agruparlos.
 
 Detectar es la mitad. Lo que de verdad evita estos ataques en SSH es
 `PasswordAuthentication no` (solo claves) y `PermitRootLogin no` en `sshd_config`,
