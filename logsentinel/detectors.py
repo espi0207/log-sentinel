@@ -351,13 +351,31 @@ def _by_host_and_user(events: list[AuthEvent], kinds: set[EventKind]) -> dict[tu
     return grouped
 
 
+def _ssh_origin(logins: list[AuthEvent], when: datetime) -> tuple[str, bool]:
+    """Desde dónde entró por SSH esa persona antes de `when`, y si esa IP es nueva para ella.
+
+    Es la última entrada, no la sesión exacta: el log no une un sudo con su conexión. Solo es
+    "nueva" si antes había entrado desde otra; con una sola entrada no hay con qué comparar."""
+    before = [e for e in logins if e.timestamp <= when]
+    if not before:
+        return "", False
+    last = before[-1]
+    new = len(before) > 1 and all(e.ip != last.ip for e in before[:-1])
+    day = "" if last.timestamp.date() == when.date() else f"el {last.timestamp:%Y-%m-%d} "
+    clock = f"{day}a las {last.timestamp:%H:%M:%S}"
+    note = f"Su última entrada por SSH fue desde {last.ip} {clock} ({last.method or 'SSH'})"
+    return f". {note}{', una IP nueva para esa cuenta en este log' if new else ''}", new
+
+
 def detect_sudo_denied(events: list[AuthEvent], cfg: Config) -> list[Finding]:
     findings = []
-    for (_, user), evs in _by_host_and_user(events, {EventKind.SUDO_DENIED}).items():
+    logins = _by_host_and_user(events, {EventKind.ACCEPTED})
+    for (host, user), evs in _by_host_and_user(events, {EventKind.SUDO_DENIED}).items():
         last = evs[-1].extra or "(sin orden)"
+        origin, new_ip = _ssh_origin(logins.get((host, user), []), evs[-1].timestamp)
         findings.append(
             Finding(
-                Severity.MEDIUM,
+                Severity.HIGH if new_ip else Severity.MEDIUM,
                 "sudo_denied",
                 f"'{user}' intentó usar sudo sin tener permiso",
                 evs[0].timestamp,
@@ -367,7 +385,7 @@ def detect_sudo_denied(events: list[AuthEvent], cfg: Config) -> list[Finding]:
                 mitre="T1548.003 Sudo and Sudo Caching",
                 details=(
                     f"{len(evs)} intento(s); la última orden fue {last[:80]}. Si nadie lo esperaba, "
-                    "puede ser una cuenta robada buscando cómo ser root"
+                    f"puede ser una cuenta robada buscando cómo ser root{origin}"
                 ),
             )
         )
@@ -376,15 +394,17 @@ def detect_sudo_denied(events: list[AuthEvent], cfg: Config) -> list[Finding]:
 
 def detect_privilege_guessing(events: list[AuthEvent], cfg: Config) -> list[Finding]:
     findings = []
-    for (_, user), evs in _by_host_and_user(events, {EventKind.SUDO_FAILED}).items():
+    logins = _by_host_and_user(events, {EventKind.ACCEPTED})
+    for (host, user), evs in _by_host_and_user(events, {EventKind.SUDO_FAILED}).items():
         # El sudo de siempre deja cada fallo dos veces, en su línea y en la de PAM; sudo-rs, solo en la
         # de PAM. Se cuenta por separado y vale la mayor: sumarlas sería contar doble.
         by_source = ([e for e in evs if e.method == PAM_METHOD], [e for e in evs if e.method != PAM_METHOD])
         total, start, end = max((_max_failures(s, cfg.privilege_window) for s in by_source), key=lambda r: r[0])
         if total >= cfg.privilege_failures:
+            origin, new_ip = _ssh_origin(logins.get((host, user), []), end)
             findings.append(
                 Finding(
-                    Severity.MEDIUM,
+                    Severity.HIGH if new_ip else Severity.MEDIUM,
                     "privilege_guessing",
                     f"'{user}' falló {total} veces la contraseña de sudo o su",
                     start,
@@ -392,7 +412,7 @@ def detect_privilege_guessing(events: list[AuthEvent], cfg: Config) -> list[Find
                     total,
                     user=user,
                     mitre="T1548.003 Sudo and Sudo Caching",
-                    details="alguien con una sesión abierta está probando contraseñas para hacerse root",
+                    details=f"alguien con una sesión abierta está probando contraseñas para hacerse root{origin}",
                 )
             )
     return findings
