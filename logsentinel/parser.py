@@ -276,6 +276,12 @@ def parse_lines(lines: Iterable[str], year: int | None = None, now: datetime | N
                 yield event
 
 
+def looks_like_syslog(line: str) -> bool:
+    """¿Tiene la forma de una línea de log del sistema, aunque no diga nada que interese?"""
+    line = line.rstrip("\r\n")
+    return bool(SYSLOG_LINE.match(line) or ISO_LINE.match(line))
+
+
 def read_lines(path: Path | str) -> Iterator[str]:
     """Lee un log normal, uno rotado y comprimido (.gz) o la entrada estándar ("-")."""
     if str(path) == "-":

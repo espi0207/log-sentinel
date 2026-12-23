@@ -76,7 +76,9 @@ Si ninguna línea de un fichero se entiende, lo dice en vez de contestar «Sin h
 (lo normal es haber pasado un log web sin `--web`, o al revés).
 
 Si encuentra algo de prioridad alta o crítica sale con código 1, así que se puede
-poner en cron y que solo moleste cuando hace falta:
+poner en cron y que solo moleste cuando hace falta. Con código 2 avisa de que algún log no se
+ha podido leer, entero o en parte (los demás se miran igual, y la lista de `--blocklist` no se
+toca para no dejarla a medias):
 
 ```cron
 0 * * * * logsentinel /var/log/auth.log > /dev/null || /usr/local/bin/avisar.sh

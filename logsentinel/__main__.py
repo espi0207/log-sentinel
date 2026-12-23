@@ -13,6 +13,7 @@ import argparse
 import ipaddress
 import sys
 import time
+import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from .detectors import Config, Finding, Severity, analyze
 from .follow import Tailer
 from .live import LiveEngine
 from .notifier import NotifyError, Outbox, build_notifier
-from .parser import parse_lines, read_lines
+from .parser import looks_like_syslog, parse_lines, read_lines
 from .report import INDENT, severity_tag, to_json, to_markdown, to_text, web_to_json, web_to_markdown, web_to_text
 from .webserver import analyze_web, parse_web_lines
 
@@ -36,6 +37,8 @@ class Mode:
         self.kind = "web" if web else "ssh"
         self.parse = parse_web_lines if web else parse_lines
         self.analyze = analyze_web if web else analyze
+        # En un auth.log tranquilo puede no haber nada que interese, y no por eso está mal.
+        self.known = (lambda line: False) if web else looks_like_syslog
         if web:
             self.renderers = {"text": web_to_text, "md": web_to_markdown, "json": web_to_json}
         else:
@@ -178,10 +181,33 @@ def run_follow(path, mode, cfg, notifiers, min_sev, host, out, from_start=False,
     return 0
 
 
-def _counted(lines, counter: list[int]):
-    for line in lines:
-        counter[0] += 1
-        yield line
+class LogError(Exception):
+    pass
+
+
+def _read_log(log, mode, year, events: list) -> None:
+    """Añade a `events` los del log. Si no se puede leer entero, LogError (lo leído antes se queda)."""
+    total = known = 0
+
+    def lines():
+        nonlocal total, known
+        for line in read_lines(log):
+            total += 1
+            known += not known and mode.known(line)
+            yield line
+
+    before = len(events)
+    try:
+        for event in mode.parse(lines(), year):
+            events.append(event)
+    except (EOFError, zlib.error) as exc:
+        raise LogError(f"{log} está cortado o dañado: solo se ha mirado hasta la línea {total}") from exc
+    except OSError as exc:
+        raise LogError(f"no se pudo leer {log}: {exc.strerror or exc}") from exc
+    if total and not known and len(events) == before:
+        # Si no, un log equivocado sale como «Sin hallazgos» y parece que todo va bien.
+        hint = "si es auth.log, quita --web" if mode.kind == "web" else "si es de nginx o Apache, usa --web"
+        raise LogError(f"ninguna de las {total} líneas de {log} se ha entendido ({hint})")
 
 
 def _in_range(events, since, until):
@@ -189,19 +215,16 @@ def _in_range(events, since, until):
 
 
 def run_batch(args, mode, cfg, allowed) -> int:
-    events = []
+    events: list = []
+    failed = 0
     for log in args.logs:
-        lines = [0]
         try:
-            parsed = list(mode.parse(_counted(read_lines(log), lines), args.year))
-        except OSError as exc:
-            print(f"error: no se pudo leer {log}: {exc.strerror or exc}", file=sys.stderr)
-            return 2
-        if lines[0] and not parsed:
-            # Si no, un log equivocado sale como «Sin hallazgos» y parece que todo va bien.
-            hint = "si es auth.log, quita --web" if mode.kind == "web" else "si es de nginx o Apache, usa --web"
-            print(f"aviso: ninguna de las {lines[0]} líneas de {log} se ha entendido ({hint})", file=sys.stderr)
-        events.extend(parsed)
+            _read_log(log, mode, args.year, events)
+        except LogError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            failed += 1
+    if failed == len(args.logs) and not events:
+        return 2
     events = _in_range(events, getattr(args, "since", None), getattr(args, "until", None))
 
     analysis = mode.analyze(events, cfg)
@@ -212,7 +235,10 @@ def run_batch(args, mode, cfg, allowed) -> int:
         if args.dashboard:
             args.dashboard.write_text(dashboard_from(analysis, source, mode.kind), encoding="utf-8")
             print(f"panel guardado en {args.dashboard}", file=sys.stderr)
-        if args.blocklist:
+        if args.blocklist and failed:
+            # Saldría incompleta, y el cortafuegos que la use desbloquearía a los que faltan.
+            print(f"aviso: {args.blocklist} se queda como estaba: falta algún log por leer", file=sys.stderr)
+        elif args.blocklist:
             ips = filter_allowed(analysis.offending_ips(), allowed)
             args.blocklist.write_text("".join(f"{ip}\n" for ip in ips), encoding="utf-8")
             print(f"{len(ips)} IP(s) guardadas en {args.blocklist}", file=sys.stderr)
@@ -220,6 +246,8 @@ def run_batch(args, mode, cfg, allowed) -> int:
         print(f"error: no se pudo escribir {exc.filename}: {exc.strerror}", file=sys.stderr)
         return 2
 
+    if failed:
+        return 2  # con un log sin mirar no se puede decir que esté todo visto
     # Código 1 si hay algo alto o crítico: así se puede usar desde cron con `|| avisar`.
     return 1 if any(f.severity >= Severity.HIGH for f in analysis.findings) else 0
 
