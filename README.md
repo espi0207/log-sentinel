@@ -132,8 +132,8 @@ Lo que pasa dentro de la máquina (también queda en `auth.log`):
 |---|---|---|---|
 | `account_created` | crítica si tiene UID 0; baja si es una cuenta de servicio sin terminal, de las que crea un paquete; si no, media | `useradd` crea una cuenta | T1136.001 |
 | `admin_group` | alta | alguien entra en `sudo`, `wheel`, `admin`, `root`, `docker` o `lxd` | T1098 |
-| `sudo_denied` | media | un usuario usa sudo sin tener permiso (`NOT in sudoers`) o pide una orden que no le dejan (`command not allowed`) | T1548.003 |
-| `privilege_guessing` | media | un usuario falla 3 veces o más en una hora la contraseña de sudo, su o pkexec (también con sudo-rs, el sudo de Ubuntu desde la 25.10) | T1548.003 |
+| `sudo_denied` | media (alta si acababa de entrar por SSH desde una IP nueva para esa cuenta) | un usuario usa sudo sin tener permiso (`NOT in sudoers`) o pide una orden que no le dejan (`command not allowed`); dice desde dónde entró | T1548.003 |
+| `privilege_guessing` | media (alta, igual que la anterior) | un usuario falla 3 veces o más en una hora la contraseña de sudo, su o pkexec (también con sudo-rs, el sudo de Ubuntu desde la 25.10) | T1548.003 |
 | `local_login_guessing` | media | 5 contraseñas mal en 5 minutos en la pantalla de inicio de sesión (GDM, SDDM, LightDM o consola) | T1110.001 |
 
 Logs web (`--web`, formato combined de nginx/Apache):
