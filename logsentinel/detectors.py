@@ -177,6 +177,7 @@ def detect_password_spraying(events: list[AuthEvent], cfg: Config) -> list[Findi
         fails = [e for e in fails if start <= e.timestamp <= start + cfg.spray_window]
         users = {e.user for e in fails}
         if len(users) >= cfg.spray_min_users and len(fails) / len(users) <= cfg.spray_max_attempts_per_user:
+            average = f"{len(fails) / len(users):.1f}".replace(".", ",")
             findings.append(
                 Finding(
                     Severity.MEDIUM,
@@ -187,7 +188,7 @@ def detect_password_spraying(events: list[AuthEvent], cfg: Config) -> list[Findi
                     len(fails),
                     ip=ip,
                     mitre="T1110.003 Password Spraying",
-                    details=f"{len(users)} cuentas existentes con {len(fails) / len(users):.1f} intentos de media",
+                    details=f"{len(users)} cuentas existentes con {average} intentos de media",
                 )
             )
     return findings
