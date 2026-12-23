@@ -7,8 +7,8 @@ para que no queden en el historial del shell ni se vean en `ps`:
     Discord:   DISCORD_WEBHOOK_URL
     Webhook:   LOGSENTINEL_WEBHOOK_URL  (le llega el hallazgo en JSON)
 
-TODO: si llegan muchos avisos de golpe habría que agruparlos en uno. Telegram no deja
-mandar más de unos 20 mensajes por minuto a un mismo grupo.
+Si llegan muchos avisos de golpe, a Telegram y Discord van juntos en uno (ver Outbox):
+Telegram no deja mandar más de unos 20 mensajes por minuto a un mismo grupo.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -56,6 +57,19 @@ def format_message(finding: Finding, host: str = "") -> str:
     return "\n".join(lines)
 
 
+GROUP_LINES, GROUP_TITLE = 10, 140  # así el mensaje cabe siempre en los 2000 caracteres de Discord
+
+
+def format_group(findings: list[Finding], host: str = "") -> str:
+    """Un solo mensaje para muchos hallazgos, con los más graves arriba."""
+    worst = sorted(findings, key=lambda f: -f.severity)
+    lines = [f"log-sentinel: {len(findings)} avisos" + (f" en {_cut(host, 100)}" if host else "")]
+    lines += [f"{ICON[f.severity]} {_cut(clean(f.title), GROUP_TITLE)}" for f in worst[:GROUP_LINES]]
+    if len(worst) > GROUP_LINES:
+        lines.append(f"… y {len(worst) - GROUP_LINES} más: están en la pantalla de log-sentinel")
+    return "\n".join(lines)
+
+
 def _post(url: str, payload: dict, opener: Callable, timeout: float) -> None:
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
@@ -83,14 +97,66 @@ def deliver(notifier, finding: Finding, host: str = "", wait: Callable[[float], 
     Antes un corte de la wifi de unos segundos y el aviso de un ataque se perdía. Si al
     final no se puede, lanza el último NotifyError: quien llama lo enseña y sigue vigilando.
     """
+    _with_retries(lambda: notifier.send(finding, host), wait)
+
+
+def _with_retries(send: Callable[[], None], wait: Callable[[float], None]) -> None:
     for attempt in range(len(RETRY_DELAYS) + 1):
         try:
-            notifier.send(finding, host)
+            send()
             return
         except NotifyError as exc:
             if not exc.retryable or attempt == len(RETRY_DELAYS):
                 raise
             wait(RETRY_DELAYS[attempt])
+
+
+class Outbox:
+    """Cola de salida de un canal: ni inunda el móvil ni pierde avisos.
+
+    Hasta SINGLES hallazgos a la vez van sueltos, con todo el detalle; si son más, en un
+    solo mensaje. Y si ya se han mandado PER_MINUTE en el último minuto, los siguientes
+    esperan y salen juntos en cuanto hay hueco. Un canal sin `send_group` (el webhook, que
+    lo lee un programa) los recibe siempre uno a uno.
+    """
+
+    SINGLES = 3
+    PER_MINUTE = 10
+
+    def __init__(self, notifier, host: str = "", clock=time.monotonic, wait=time.sleep, on_error=None) -> None:
+        self.notifier, self.host, self.clock, self.wait = notifier, host, clock, wait
+        self.on_error = on_error or (lambda notifier, exc: None)
+        self.pending: list[Finding] = []
+        self.sent: deque[float] = deque()  # a qué hora salió cada mensaje
+
+    def add(self, findings: list[Finding]) -> None:
+        self.pending.extend(findings)
+        self.flush()
+
+    def flush(self, force: bool = False) -> None:
+        """Manda lo que espera, si hay hueco. Con `force` (al cerrar) lo manda ya."""
+        if not self.pending:
+            return
+        groups = hasattr(self.notifier, "send_group")
+        now = self.clock()
+        while self.sent and now - self.sent[0] >= 60:
+            self.sent.popleft()
+        if groups and not force and len(self.sent) >= self.PER_MINUTE:
+            return
+        batch, self.pending = self.pending, []
+        if groups and len(batch) > self.SINGLES:
+            self._send(lambda: _with_retries(lambda: self.notifier.send_group(batch, self.host), self.wait), now)
+            return
+        for finding in batch:
+            self._send(lambda finding=finding: deliver(self.notifier, finding, self.host, self.wait), now)
+
+    def _send(self, send: Callable[[], None], now: float) -> None:
+        self.sent.append(now)
+        try:
+            send()
+        except NotifyError as exc:
+            # Si Telegram está caído no quiero que se pare la vigilancia: se avisa y se sigue.
+            self.on_error(self.notifier, exc)
 
 
 @dataclass
@@ -103,6 +169,10 @@ class TelegramNotifier:
         url = f"https://api.telegram.org/bot{self.token}/sendMessage"
         _post(url, {"chat_id": self.chat_id, "text": format_message(finding, host)}, opener, timeout)
 
+    def send_group(self, findings, host: str = "", opener: Callable = urllib.request.urlopen, timeout=10) -> None:
+        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
+        _post(url, {"chat_id": self.chat_id, "text": format_group(findings, host)}, opener, timeout)
+
 
 @dataclass
 class DiscordNotifier:
@@ -111,6 +181,9 @@ class DiscordNotifier:
 
     def send(self, finding: Finding, host: str = "", opener: Callable = urllib.request.urlopen, timeout=10) -> None:
         _post(self.url, {"content": format_message(finding, host)}, opener, timeout)
+
+    def send_group(self, findings, host: str = "", opener: Callable = urllib.request.urlopen, timeout=10) -> None:
+        _post(self.url, {"content": format_group(findings, host)}, opener, timeout)
 
 
 @dataclass
