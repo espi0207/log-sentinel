@@ -17,6 +17,7 @@ import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from . import __version__
 from .ansi import clean, paint
 from .dashboard import dashboard_from
 from .detectors import Config, Finding, Severity, analyze
@@ -78,6 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="logsentinel",
         description="Detecta ataques en logs de SSH (auth.log) y de servidores web (nginx/Apache)",
     )
+    p.add_argument("--version", action="version", version=f"logsentinel {__version__}")
     p.add_argument("logs", nargs="+", help="ficheros de log (vale .gz, y '-' para leer de stdin)")
     p.add_argument("--web", action="store_true", help="los ficheros son logs de nginx/Apache")
     p.add_argument("--follow", "-f", action="store_true", help="vigilar el fichero en vivo y avisar al momento")

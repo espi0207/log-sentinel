@@ -3,6 +3,9 @@ import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pytest
+
+import logsentinel
 from logsentinel.__main__ import Mode, main, run_follow
 from logsentinel.dashboard import build_dashboard, dashboard_from
 from logsentinel.detectors import Config, Finding, Severity, analyze
@@ -254,3 +257,11 @@ def test_since_with_timezone_does_not_crash(tmp_path, capsys):
     log = tmp_path / "auth.log"
     log.write_text("Sep 25 10:00:01 srv sshd[1]: Failed password for root from 203.0.113.5 port 1 ssh2\n")
     assert main([str(log), "--year", "2026", "--since", "2026-09-25T00:00:00+02:00"]) == 0
+
+
+def test_version(capsys):
+    """Es lo primero que se pide al avisar de un fallo."""
+    with pytest.raises(SystemExit) as salida:
+        main(["--version"])
+    assert salida.value.code == 0
+    assert capsys.readouterr().out.strip() == f"logsentinel {logsentinel.__version__}"
