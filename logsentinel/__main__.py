@@ -233,7 +233,7 @@ def run_batch(args, mode, cfg, allowed) -> int:
 
     try:
         if args.dashboard:
-            args.dashboard.write_text(dashboard_from(analysis, source, mode.kind), encoding="utf-8")
+            args.dashboard.write_text(dashboard_from(analysis, source, mode.kind, failed), encoding="utf-8")
             print(f"panel guardado en {args.dashboard}", file=sys.stderr)
         if args.blocklist and failed:
             # Saldría incompleta, y el cortafuegos que la use desbloquearía a los que faltan.

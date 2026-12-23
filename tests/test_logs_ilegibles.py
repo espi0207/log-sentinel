@@ -64,3 +64,11 @@ def test_con_un_log_sin_leer_no_se_pisa_la_lista_de_bloqueo(tmp_path, attack, ca
     assert main([str(tmp_path / "no-existe.log"), str(attack), "--blocklist", str(blocklist)]) == 2
     assert blocklist.read_text() == "198.51.100.7\n"
     assert "bloqueadas.txt" in capsys.readouterr().err
+
+
+def test_el_panel_dice_que_falta_un_log(tmp_path, attack):
+    panel = tmp_path / "panel.html"
+    main([str(attack), "--dashboard", str(panel)])
+    assert "incompleto" not in panel.read_text()
+    main([str(tmp_path / "no-existe.log"), str(attack), "--dashboard", str(panel)])
+    assert "Panel incompleto: 1 log sin leer entero<" in panel.read_text()
