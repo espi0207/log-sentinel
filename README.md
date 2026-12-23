@@ -140,15 +140,15 @@ Logs web (`--web`, formato combined de nginx/Apache):
 
 | Regla | Prioridad | Ejemplos | MITRE ATT&CK |
 |---|---|---|---|
-| `rce` | crítica | `;id`, `\|cat /etc/passwd`, `$(whoami)`, `${jndi:...}` (Log4Shell, también ofuscado como `${${lower:j}ndi:...}`), Shellshock, Spring4Shell | T1190 |
+| `rce` | crítica | `;id`, `\|cat /etc/passwd`, `$(whoami)`, `${jndi:...}` (Log4Shell, también ofuscado como `${${lower:j}ndi:...}`), Shellshock, Spring4Shell, ThinkPHP, opciones de PHP en la URL (`allow_url_include`) | T1190 |
 | `webshell` | crítica | `/uploads/c99.php`, `wso.php`, cualquier `.php?cmd=` | T1505.003 |
 | `ssrf` | alta | `?url=http://169.254.169.254/...` (credenciales de la nube), `gopher://` | T1190 |
 | `file_inclusion` | alta | `php://filter`, `data://text`, `expect://` | T1190 |
 | `ssti` | alta | `{{7*7}}`, `${7*7}`, `{{config}}`, `__class__` | T1190 |
-| `sqli` | alta | `UNION SELECT`, `' OR '1'='1`, `SLEEP(`, `AND 5231=5231`, `;DROP TABLE`, `ORDER BY 9--` | T1190 |
+| `sqli` | alta | `UNION SELECT` (también `/*!50000UNION*/`), `extractvalue(`, `' OR '1'='1`, `SLEEP(`, `AND 5231=5231`, `;DROP TABLE`, `ORDER BY 9--` | T1190 |
 | `path_traversal` | alta | `../../etc/passwd`, `/proc/self/environ`, `..;/` (Tomcat), `..%c0%af` | T1083 |
-| `exposed_file` | alta | el servidor responde 200 a `/.env`, `/.git/config`, `/.aws/`, `/.htpasswd`...: ya no es alguien probando, el archivo estaba ahí | T1552.001 |
-| `xss` | media | `<script`, `onerror=`, `javascript:` | T1059.007 |
+| `exposed_file` | alta | el servidor responde 200 a `/.env`, `/.git/config`, `/.aws/`, `/.htpasswd`, `/wp-config.php.bak`, `/dump.sql`, `/actuator/env`...: ya no es alguien probando, el archivo estaba ahí | T1552.001 |
+| `xss` | media | `<script`, `<iframe`, cualquier `on...=` dentro de una etiqueta, `javascript:` con una llamada | T1059.007 |
 | `recon_scanner` | media | pide 3 rutas o más del tipo `/.env`, `/.git/`, `/wp-admin` y le dan error (el dueño entrando en su panel no cuenta) | T1595.003 |
 | `scanner_tool` | media | el User-Agent es de sqlmap, Nikto, Nuclei, WPScan, gobuster, ffuf... | T1595.002 |
 | `web_login_bruteforce` | media | 10 POST o más a `/wp-login.php`, `/xmlrpc.php`, `/login`... en 5 minutos | T1110.001 |
@@ -183,8 +183,8 @@ Algunas cosas que me costó más resolver:
   una ventana deslizante con dos punteros sobre los fallos ordenados, que es O(n).
 - **Normalizar las URLs antes de buscar firmas.** Los ataques web casi nunca llegan
   en texto plano: `%27` es una comilla, `+` es un espacio en la query string, y hay
-  quien codifica dos veces (`%252e` -> `%2e` -> `.`) o usa `/**/` como espacio en
-  SQL. Todo eso se deshace antes de comparar. También se mira el User-Agent, porque
+  quien codifica dos veces (`%252e` -> `%2e` -> `.`) o usa comentarios de
+  SQL como espacios (`/**/`, `/*!50000...*/`). Todo eso se deshace antes de comparar. También se mira el User-Agent, porque
   Log4Shell y Shellshock suelen venir ahí.
 - **El año de syslog.** El formato clásico no guarda el año (`Sep 25 10:15:32`). Se
   deduce de la fecha actual: si la fecha quedaría en el futuro, es del año pasado.

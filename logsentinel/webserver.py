@@ -46,7 +46,11 @@ SQLI = re.compile(
     r"|;\s*(?:drop|insert|update|delete|create|alter|truncate|exec)\s+\w"
     r"|\border\s+by\s+\d+\s*(?:--|#|/\*)"
     r"|'\s*--"
+    r"|\bunion\s*(?:all\s+|distinct\s+)?\(?\s*select\b"
 )
+# <details ontoggle=...>, <input onfocus=...>: cualquier etiqueta con un on...=; y javascript: con una llamada
+# detrás («javascript: a guide» es una búsqueda normal). Con topes, para que una petición larguísima no lo cuelgue.
+XSS = re.compile(r"<[a-z]\w{0,20}[\s/][^<>]{0,300}?\bon[a-z]{3,25}\s?=|javascript:[^\s(`]{0,100}[(`]")
 
 
 # /uploads/c99.php, /wso.php... o cualquier .php/.jsp/.asp que recibe ?cmd= o ?exec=
@@ -90,8 +94,6 @@ SIGNATURES = {
         "Inyección SQL",
         "T1190 Exploit Public-Facing Application",
         (
-            "union select",
-            "union all select",
             "' or '",
             '" or "',
             " or 1=1",
@@ -107,6 +109,9 @@ SIGNATURES = {
             "into outfile",
             "xp_cmdshell",
             "@@version",
+            # errores a propósito: el dato robado sale dentro del mensaje
+            "extractvalue(",
+            "updatexml(",
         ),
         SQLI,
     ),
@@ -121,8 +126,20 @@ SIGNATURES = {
         Severity.CRITICAL,
         "Intento de ejecución de comandos",
         "T1190 Exploit Public-Facing Application",
-        # class.module.classloader es Spring4Shell (CVE-2022-22965)
-        ("${jndi:", "() {", "/bin/sh", "/bin/bash", "nc -e", "cmd.exe", "powershell", "class.module.classloader"),
+        (
+            "${jndi:",
+            "() {",
+            "/bin/sh",
+            "/bin/bash",
+            "nc -e",
+            "cmd.exe",
+            "powershell",
+            "class.module.classloader",  # Spring4Shell (CVE-2022-22965)
+            "allow_url_include",  # opciones de PHP en la URL (CVE-2012-1823 y CVE-2024-4577)
+            "auto_prepend_file",
+            "\\think\\app",  # ThinkPHP (CVE-2018-20062)
+            "getruntime()",  # Java: Confluence, Struts...
+        ),
         CMD_INJECTION,
     ),
     "webshell": Signature(
@@ -156,7 +173,8 @@ SIGNATURES = {
         Severity.MEDIUM,
         "Cross-site scripting (XSS)",
         "T1059.007 JavaScript",
-        ("<script", "onerror=", "onload=", "javascript:", "alert(", "<img ", "<svg "),
+        ("<script", "onerror=", "onload=", "alert(", "<img ", "<svg ", "<iframe"),
+        XSS,
     ),
 }
 
@@ -198,6 +216,10 @@ OVERLONG = re.compile(r"%c0%af|%c0%ae|%c1%9c|%e0%80%af", re.IGNORECASE)
 OVERLONG_CHARS = {"%c0%af": "/", "%c0%ae": ".", "%c1%9c": "\\", "%e0%80%af": "/"}
 
 
+# /*x*/ entero; de /*!50000union*/, solo lo de fuera
+SQL_COMMENT = re.compile(r"/\*(?!!)[^*]{0,100}\*/|/\*!\d{0,6}|\*/")
+
+
 def _resolve_log4j_lookups(text: str) -> str:
     for _ in range(10):
         resolved = LOG4J_LOOKUP.sub(r"\1", text)
@@ -213,7 +235,7 @@ def normalize(text: str) -> str:
     - Descodifica %xx hasta tres veces: con doble codificación (%252e -> %2e -> .)
       se saltan los filtros que solo descodifican una vez.
     - El '+' de la query string es un espacio: ?id=1+union+select.
-    - Los comentarios SQL /**/ hacen de espacio: union/**/select.
+    - Los comentarios SQL /**/ hacen de espacio: union/**/select. Y MySQL ejecuta lo que va en /*!50000 ... */.
     """
     # nginx escribe los bytes raros y las comillas como \xHH y Apache como \" en el log.
     text = LOG_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else m[0][1], text)
@@ -223,7 +245,9 @@ def normalize(text: str) -> str:
         if decoded == text:
             break
         text = decoded
-    text = text.lower().replace("/**/", " ")
+    text = text.lower()
+    if "/*" in text:
+        text = SQL_COMMENT.sub(" ", text)
     if "${" in text:
         text = _resolve_log4j_lookups(text)
     return " ".join(text.split())
@@ -390,7 +414,13 @@ def _login_bruteforce_findings(events: list[WebEvent], cfg: Config) -> list[Find
 
 
 # De las rutas sensibles, las que son archivos con secretos dentro: nadie debería poder bajarlos.
-SECRET_FILES = ("/.env", "/.git/", "/.svn/", "/.aws/", "/.ssh/", "/.htpasswd", "/backup.sql")
+SECRET_FILES = ("/.env", "/.git/", "/.svn/", "/.aws/", "/.ssh/", "/.htpasswd", "/.npmrc", "/.docker/config.json")
+# Copias de un .php (el servidor las entrega tal cual, con sus contraseñas), volcados de una base de datos, llaves y
+# lo que enseña Spring Boot si se deja abierto.
+SECRET_NAMES = re.compile(
+    r"\.php(?:~|\.(?:bak|old|orig|save|swp|txt))$|\.sql(?:\.gz|\.zip|\.bz2)?$|/id_(?:rsa|ed25519|ecdsa)$|"
+    r"/actuator/(?:env|heapdump)$"
+)
 
 
 def _is_sensitive(path: str) -> bool:
@@ -398,7 +428,7 @@ def _is_sensitive(path: str) -> bool:
 
 
 def _is_secret(path: str) -> bool:
-    return any(s in path for s in SECRET_FILES)
+    return any(s in path for s in SECRET_FILES) or bool(SECRET_NAMES.search(path))
 
 
 def _exposed_findings(events: list[WebEvent]) -> list[Finding]:
